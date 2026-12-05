@@ -1,9 +1,9 @@
 - id: trailer-guard
   name: Block unwanted commit trailers
   description: >-
-    Rejects commit messages that contain blocked trailer lines
-    (default: Co-Authored-By, Claude-Session). Configure with
-    args: [--block, Name] and/or [--strip].
+    Enforces the repository's .trailer-guard policy on commit-message
+    trailers (default without a policy: block Co-Authored-By and
+    Claude-Session).
   entry: hooks/trailer-guard.sh
   language: script
   stages: [commit-msg]
