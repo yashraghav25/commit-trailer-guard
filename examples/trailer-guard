@@ -1,0 +1,20 @@
+# Example policy. Copy to .trailer-guard at the top of your repository.
+# Format: git config syntax (see README.md, "The policy file").
+# Check it with: sh hooks/trailer-guard.sh --validate
+[policy]
+	version = 1
+	mode = reject
+	caseSensitive = false
+
+	# Block every "...-By:" trailer and AI session markers...
+	blocked = *-By
+	blocked = Claude-Session
+	blocked = Generated-By
+
+	# ...except the ones the project relies on.
+	allowed = Signed-off-by
+	allowed = Reviewed-by
+	allowed = Acked-by
+
+	# Commits created by the merge bot carry this marker and are exempt.
+	ignore = Merge-Generated-By

@@ -1,12 +1,20 @@
 name: Commit Trailer Guard
-description: Fail when any commit in a pull request or push has blocked trailer lines (default Co-Authored-By, Claude-Session).
+description: Enforce the repository's .trailer-guard policy on every commit in a pull request or push.
 branding:
   icon: shield
   color: gray-dark
 
 inputs:
+  policy-ref:
+    description: >-
+      Commit whose committed .trailer-guard file is the policy. Defaults to the
+      base commit, so a pull request cannot loosen the policy that checks it.
+    required: false
+    default: ""
   block:
-    description: Comma-separated trailer names to block. Empty means the defaults (Co-Authored-By, Claude-Session).
+    description: >-
+      Legacy: comma-separated trailer names to block, for repositories without
+      a .trailer-guard file. It is an error to combine this with a policy file.
     required: false
     default: ""
   base:
@@ -25,6 +33,7 @@ runs:
       shell: bash
       env:
         BLOCK: ${{ inputs.block }}
+        POLICY_REF: ${{ inputs.policy-ref }}
         BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
         HEAD: ${{ inputs.head || github.event.pull_request.head.sha || github.sha }}
       run: |
@@ -38,10 +47,11 @@ runs:
           exit 2
         fi
         args=()
+        [ -n "$POLICY_REF" ] && args+=(--policy-rev "$POLICY_REF")
         IFS=',' read -r -a names <<< "$BLOCK"
-        for n in "${names[@]}"; do
+        # ${x[@]+...} keeps bash 3.2 (macOS) happy with empty arrays under set -u
+        for n in ${names[@]+"${names[@]}"}; do
           n="${n#"${n%%[![:space:]]*}"}"; n="${n%"${n##*[![:space:]]}"}"
           [ -n "$n" ] && args+=(--block "$n")
         done
-        # ${args[@]+...} keeps bash 3.2 (macOS) happy when args is empty under set -u
         sh "$GITHUB_ACTION_PATH/hooks/check-range.sh" ${args[@]+"${args[@]}"} "$BASE" "$HEAD"

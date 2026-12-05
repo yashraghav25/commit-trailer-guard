@@ -15,5 +15,5 @@ jobs:
         with:
           fetch-depth: 0 # the full history is needed to read every commit in the range
       - uses: yashraghav25/commit-trailer-guard@v1
-        # with:
-        #   block: Co-Authored-By, Claude-Session, Generated-By
+        # The policy is .trailer-guard as committed in the base commit, so a
+        # pull request cannot loosen the policy that checks it.

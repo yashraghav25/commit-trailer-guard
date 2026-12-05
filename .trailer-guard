@@ -1,0 +1,7 @@
+# Commit-trailer policy for this repository (enforced by its own hook and CI).
+[policy]
+	version = 1
+	mode = reject
+	blocked = Co-Authored-By
+	blocked = Claude-Session
+	blocked = Generated-By

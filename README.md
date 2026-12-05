@@ -1,31 +1,128 @@
 # commit-trailer-guard
 
-A `commit-msg` git hook that rejects commit messages containing trailer lines
-you don't want in your history: by default `Co-Authored-By:` and
-`Claude-Session:`. The check runs on your machine, so the commit is never
-created. It ships with a GitHub Action that enforces the same rule on the
-server, where it can't be skipped.
+Policy-as-code for commit-message trailers. A repository declares which
+trailer lines (`Co-Authored-By:`, `Claude-Session:`, `Generated-By:`, ...) it
+does not accept, in a `.trailer-guard` file. That one policy is enforced by:
+
+- a `commit-msg` hook on developer machines, so the commit is never created,
+- a GitHub Action (or any CI) on the server, where the check can't be skipped.
 
 ```text
 $ git commit -m "Fix parser" -m "Co-Authored-By: Bot <bot@example.com>"
 trailer-guard: commit rejected, the message contains blocked trailer line(s):
 
-    line 3: Co-Authored-By: Bot <bot@example.com>
+    line 3: Co-Authored-By: Bot <bot@example.com>   [blocked: *-By]
 
-Blocked names: Co-Authored-By, Claude-Session
+Policy: .trailer-guard (repository)
 Remove those lines and commit again. To reuse your message:
     git commit -e -F "$(git rev-parse --git-dir)/COMMIT_EDITMSG"
 ```
 
-- Plain POSIX `sh` + `awk`: runs on Linux, macOS and Windows (Git for Windows ships `sh`).
-- Matches **trailer lines only**, case-insensitively. A sentence like
-  "remove Co-Authored-By handling" is fine.
-- Ignores comment lines and everything below the `git commit -v` scissors line.
-- Choose your own list of names, or **strip** the lines instead of rejecting.
+- Plain POSIX `sh` + `awk` + `git`: runs on Linux, macOS and Windows (Git for
+  Windows ships `sh`). No runtime to install.
+- Without a policy file it blocks `Co-Authored-By` and `Claude-Session`, as in 1.0.
+
+## The policy file
+
+Put `.trailer-guard` at the top of your repository and commit it:
+
+```ini
+# .trailer-guard
+[policy]
+	version = 1
+	mode = reject              # or: strip (remove the lines instead of failing)
+	caseSensitive = false      # trailer names compare case-insensitively by default
+
+	blocked = *-By             # '*' matches any run of letters, digits and '-'
+	blocked = Claude-Session
+	allowed = Signed-off-by    # exceptions: allowed wins over blocked
+	allowed = Reviewed-by
+	ignore = Merge-Generated-By   # a commit carrying this trailer is exempt
+```
+
+The format is git config syntax: `#` comments, one `key = value` per line, and
+repeat a key to add list items. It is read by **git itself**, with
+`git config --file` locally and `git config --blob` in CI. trailer-guard has no
+parser of its own, so there is nothing that could read the file differently in
+two places.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `version` | yes | Policy format version. Must be `1`. A future trailer-guard that changes the meaning will bump it, and an older guard refuses a newer policy instead of guessing. |
+| `mode` | no | `reject` (default) fails the commit. `strip` removes the offending lines and lets the commit through. CI always rejects. |
+| `caseSensitive` | no | `false` (default) or `true`. Git treats trailer names case-insensitively. |
+| `blocked` | yes, 1+ | Trailer-name patterns that are not allowed. |
+| `allowed` | no | Patterns that are always fine, even if a `blocked` pattern matches. Combined with `blocked = *` this gives an allowlist. |
+| `ignore` | no | If a commit contains a trailer matching one of these, the whole commit is exempt. Meant for markers that bots add. Anyone can write such a trailer, so treat it as a deliberate escape hatch. |
+
+### Exact semantics
+
+The same rules apply in every consumer, because they all run the same script:
+
+1. A **trailer line** starts in column 1 with a name (a letter or digit, then
+   letters, digits or `-`), optional spaces, then `:`. This is git's own
+   trailer shape. Indented lines are continuations, not trailers, and lines
+   inside sentences never match.
+2. A **pattern** is letters, digits, `-` and `*`. It must match the whole name:
+   `*-By` matches `Tested-By` but not `By-Line`.
+3. For each trailer line: `ignore` match → the commit is exempt; else `allowed`
+   match → fine; else `blocked` match → violation.
+4. Invalid policy (unknown key, bad pattern, missing version, a key set twice,
+   syntax error) → **error, exit 2**. The commit is blocked and CI fails. A
+   broken policy never silently passes.
+
+### Where the policy comes from
+
+First match wins:
+
+| Source | Used by |
+|---|---|
+| `--policy FILE` | anyone, explicitly |
+| `--policy-rev REV`: `.trailer-guard` as committed in `REV` | CI (`check-range.sh` and the Action) |
+| `.trailer-guard` at the top of the working tree | local hooks |
+| `git config trailerguard.policy PATH`: a personal policy file | developer machines, for repositories without a policy |
+| legacy: `--block` / `--strip` / `--reject`, `git config trailerguard.block` / `trailerguard.mode` | 1.0 setups |
+| built-in defaults: block `Co-Authored-By`, `Claude-Session`; reject | everything else |
+
+When a policy file applies, the legacy `git config` keys are ignored. Passing
+`--block`, `--strip` or `--reject` alongside a policy file is an error, so a
+repository can't end up with two policies at once.
+
+### Inspect and validate
+
+```sh
+sh hooks/trailer-guard.sh --validate              # the policy this repo resolves to
+sh hooks/trailer-guard.sh --validate --policy-rev origin/main
+```
+
+`--validate` checks the policy and prints the effective result in
+`.trailer-guard` syntax, with a `# source:` line. The output is itself a valid
+policy file, so `--validate > .trailer-guard` starts a policy from your
+current settings.
+
+### How local and CI stay in agreement
+
+- **One interpreter.** The hook, pre-commit, the Action and `check-range.sh`
+  all call `hooks/trailer-guard.sh`. There is no second implementation.
+- **One parser.** git reads the policy file in every case.
+- **Versioned format.** An installed hook older than the policy refuses it
+  (exit 2) instead of interpreting it differently.
+- **Trusted policy in CI.** CI reads `.trailer-guard` from the **base** commit
+  (`--policy-rev`), not from the pull request. A PR that loosens the policy
+  is still checked against the old one. The new policy applies once it is
+  merged. To opt in earlier, set `policy-ref`.
+- **Tested.** `tests/run.sh` commits a corpus of messages through the real hook
+  and through CI, and asserts that both reach the same verdict.
+
+The one place they can differ is in the safe direction. The hook sees the
+message before git removes comments and the text below the `git commit -v`
+scissors line, so it can be stricter than CI, never looser. With `mode = strip`,
+CI also accepts what the hook committed (tested).
 
 ## Install
 
-Pick the option that fits. They can be combined.
+Pick the option that fits. They can be combined, and all of them read the
+same `.trailer-guard`.
 
 ### 1. pre-commit framework (recommended for teams)
 
@@ -34,11 +131,9 @@ Add to `.pre-commit-config.yaml` in your repository:
 ```yaml
 repos:
   - repo: https://github.com/yashraghav25/commit-trailer-guard
-    rev: v1.0.0
+    rev: v1.1.0
     hooks:
       - id: trailer-guard
-        # args: [--block, Co-Authored-By, --block, Generated-By]   # custom list
-        # args: [--strip]                                          # strip instead of reject
 ```
 
 Then each person runs this once:
@@ -46,6 +141,8 @@ Then each person runs this once:
 ```sh
 pre-commit install --hook-type commit-msg
 ```
+
+Configure it with `.trailer-guard`, not `args:`, so the hook and CI read the same policy.
 
 ### 2. Installer script (no extra tools)
 
@@ -73,6 +170,11 @@ What the installer does:
   the global one; use option 1 or repo mode there. The installer refuses to
   replace a global `core.hooksPath` you already have unless you pass `--force`.
 - Remove it with the same command plus `--uninstall`. Your original hooks are restored.
+- Each repository's `.trailer-guard` applies automatically. For repositories
+  without one, you can set a personal policy:
+  `git config --global trailerguard.policy ~/.config/trailer-guard-policy`.
+- The installed hook is a copy. Re-run the installer to upgrade it. If a
+  repository's policy needs a newer version, the hook tells you so.
 
 ### 3. CI enforcement (GitHub Actions)
 
@@ -95,28 +197,16 @@ jobs:
           fetch-depth: 0
       - uses: yashraghav25/commit-trailer-guard@v1
         # with:
-        #   block: Co-Authored-By, Claude-Session, Generated-By
+        #   policy-ref: ${{ github.sha }}   # use the PR's own policy (not recommended)
 ```
 
 Then mark the check as **required** in your branch protection settings.
-Other CI systems can call the script directly:
+Other CI systems can call the script directly. It reads the policy from
+`BASE` the same way:
 
 ```sh
 sh hooks/check-range.sh "$BASE_SHA" "$HEAD_SHA"
 ```
-
-## Configuration
-
-From highest to lowest priority:
-
-| Where | Blocked names | Mode |
-|---|---|---|
-| Hook arguments | `--block NAME` (repeatable; replaces the defaults) | `--strip` / `--reject` |
-| `git config` (repo or `--global`) | `git config --add trailerguard.block NAME` | `git config trailerguard.mode strip` |
-| Built-in defaults | `Co-Authored-By`, `Claude-Session` | `reject` |
-
-Installer users (option 2) configure the hook with `git config`, because git
-calls the hook without arguments.
 
 ## What this can and cannot stop
 
@@ -125,6 +215,7 @@ calls the hook without arguments.
 | A tool or person adds a trailer during `git commit` | blocked | blocked |
 | `git commit --no-verify` | **not blocked** | blocked |
 | Commits made in the GitHub web editor | not run | blocked |
+| A PR that edits `.trailer-guard` to allow its own trailers | the edited policy applies locally | blocked: CI uses the base commit's policy |
 | `Co-authored-by` lines GitHub adds when it squash-merges | not run | **not blocked**: they are added at merge time, after CI has run |
 | `git commit --amend` that keeps an existing trailer | blocked | blocked |
 | Cherry-pick or rebase of commits that already have the trailer | **not run** (git skips `commit-msg` there) | blocked |
@@ -133,6 +224,18 @@ If the lines come from an AI coding tool, also turn the attribution off at the
 source. Claude Code, for example, has an attribution setting in its
 `settings.json`; see the Claude Code settings documentation. The hook then
 catches anything that still gets through.
+
+## Changes in 1.1
+
+- **New:** the `.trailer-guard` policy file, with `allowed`, `ignore`,
+  `caseSensitive` and `*` patterns; `--validate`; `--policy` and `--policy-rev`;
+  the personal policy (`trailerguard.policy`); and the Action's `policy-ref` input.
+- **New:** CI reads the policy from the base commit.
+- **Changed:** trailers must start in column 1, as in git. 1.0 also matched
+  indented lines. Comment and scissors handling is gone because it is no
+  longer needed: such lines can't match. `--verbatim` is still accepted but
+  does nothing.
+- **Unchanged:** without a policy file, behaviour and options are the same as 1.0.
 
 ## Development
 
@@ -143,19 +246,20 @@ sh tests/run.sh
 The tests use a temporary `HOME`, so they never change your real git config.
 CI runs them on Linux, macOS and Windows.
 
-## Publishing your copy
+## Releasing
 
-1. Replace `OWNER` in this README and in `examples/` with your GitHub user or organisation.
-2. Make sure the scripts are committed as executable (required by pre-commit's `language: script`).
-   On Windows, git doesn't record this on its own:
+1. Scripts must be committed as executable (required by pre-commit's
+   `language: script`). On Windows, git doesn't record this on its own:
 
    ```sh
    git add --chmod=+x hooks/trailer-guard.sh hooks/check-range.sh install.sh tests/run.sh
    ```
 
-3. Push to GitHub, then tag a release (`git tag v1.0.0 && git push --tags`) and a
-   moving major tag (`git tag -f v1 && git push -f origin v1`) for `uses: ...@v1`.
-4. Optional: publish the action to the GitHub Marketplace from the release page.
+2. Tag the release and move the major tag used by `uses: ...@v1`:
+
+   ```sh
+   git tag v1.1.0 && git tag -f v1 && git push origin v1.1.0 && git push -f origin v1
+   ```
 
 ## License
 
