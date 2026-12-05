@@ -1,0 +1,19 @@
+# Copy to .github/workflows/commit-trailer-guard.yml in your repository,
+# then make "commit-trailer-guard" a required status check on your main branch.
+name: commit-trailer-guard
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the full history is needed to read every commit in the range
+      - uses: OWNER/commit-trailer-guard@v1
+        # with:
+        #   block: Co-Authored-By, Claude-Session, Generated-By

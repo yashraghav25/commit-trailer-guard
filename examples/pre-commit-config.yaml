@@ -1,0 +1,10 @@
+# Add to .pre-commit-config.yaml in your repository, then run once:
+#   pre-commit install --hook-type commit-msg
+repos:
+  - repo: https://github.com/OWNER/commit-trailer-guard
+    rev: v1.0.0
+    hooks:
+      - id: trailer-guard
+        # Optional: choose your own list (replaces the defaults) and/or strip instead of reject
+        # args: [--block, Co-Authored-By, --block, Claude-Session, --block, Generated-By]
+        # args: [--strip]
