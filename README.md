@@ -18,6 +18,8 @@ Remove those lines and commit again. To reuse your message:
     git commit -e -F "$(git rev-parse --git-dir)/COMMIT_EDITMSG"
 ```
 
+- At a terminal, it offers to **fix the message for you** instead of only
+  rejecting it (see [Interactive repair](#interactive-repair)).
 - Plain POSIX `sh` + `awk` + `git`: runs on Linux, macOS and Windows (Git for
   Windows ships `sh`). No runtime to install.
 - Without a policy file it blocks `Co-Authored-By` and `Claude-Session`, as in 1.0.
@@ -118,6 +120,50 @@ The one place they can differ is in the safe direction. The hook sees the
 message before git removes comments and the text below the `git commit -v`
 scissors line, so it can be stricter than CI, never looser. With `mode = strip`,
 CI also accepts what the hook committed (tested).
+
+## Interactive repair
+
+When you commit from a terminal and the policy's mode is `reject`, the hook
+doesn't just fail. It offers to fix the message:
+
+```text
+$ git commit -m "Fix parser" -m "Co-Authored-By: Bot <b@b>" -m "Claude-Session: abc"
+
+trailer-guard: found 2 blocked trailer(s):
+
+    line 3: Co-Authored-By: Bot <b@b>   [blocked: Co-Authored-By]
+    line 5: Claude-Session: abc   [blocked: Claude-Session]
+
+Policy: built-in defaults
+
+  [1] Remove blocked trailers and commit
+  [2] Edit commit message
+  [3] Abort
+
+Choose 1, 2 or 3:
+```
+
+- **1** removes exactly the blocked lines and the commit goes ahead.
+- **2** opens your git editor (`core.editor`, `VISUAL`, `EDITOR`), even after
+  `git commit -m`. If the message still breaks the policy after you save, the
+  menu comes back.
+- **3** (or no answer) aborts. Your message is kept, and the hook prints how to reuse it.
+
+The repaired message is checked again by the same rules before the commit
+goes ahead, so whatever the menu lets through, CI accepts too (tested).
+
+When the menu appears:
+
+| Setting (`TRAILER_GUARD_INTERACTIVE` env var, or `git config trailerguard.interactive`) | Behaviour |
+|---|---|
+| `auto` (default) | Only when git's stderr is a terminal and `/dev/tty` can be opened. GUI clients, IDEs, scripts and the pre-commit framework (which captures output) get the plain rejection. |
+| `true` | Whenever `/dev/tty` can be opened. |
+| `false` | Never. Plain rejection, as in 1.1. |
+
+The environment variable wins over git config. CI (`--ci`, `check-range.sh`,
+the Action) never prompts, and `mode = strip` never needs to. This is a
+personal preference, not policy, so it isn't a `.trailer-guard` key: it
+doesn't change what is allowed, only how you're told.
 
 ## Install
 
@@ -224,6 +270,13 @@ If the lines come from an AI coding tool, also turn the attribution off at the
 source. Claude Code, for example, has an attribution setting in its
 `settings.json`; see the Claude Code settings documentation. The hook then
 catches anything that still gets through.
+
+## Changes in 1.2
+
+- **New:** interactive repair menu (remove / edit / abort) for rejected commits
+  made at a terminal. Controlled by `TRAILER_GUARD_INTERACTIVE` or
+  `git config trailerguard.interactive`. Default `auto`, which stays off for
+  GUIs, scripts and CI.
 
 ## Changes in 1.1
 

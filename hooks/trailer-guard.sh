@@ -50,6 +50,11 @@ Options:
   --strip, --reject    legacy: choose the mode
   -h, --help           show this help
 
+Interactive repair (reject mode, at a terminal): instead of only rejecting,
+offer to remove the blocked trailers, edit the message, or abort. Controlled by
+TRAILER_GUARD_INTERACTIVE or git config trailerguard.interactive:
+auto (default: only when stderr is a terminal), true, false.
+
 Exit status: 0 allowed, 1 blocked, 2 usage or policy error.
 EOF
 }
@@ -311,6 +316,120 @@ scan() {
     }' "$msg_file"
 }
 
+
+# --- interactive remediation ---------------------------------------------------
+# When a person is at a terminal, offer to fix the message instead of only
+# rejecting it. Never used by CI (--ci), and never when nobody can answer: git
+# runs hooks with stdin from /dev/null, so the menu talks to the terminal
+# directly through /dev/tty.
+#
+#   TRAILER_GUARD_INTERACTIVE / git config trailerguard.interactive:
+#     auto (default)  only when stderr is a terminal and /dev/tty can be opened
+#     true / false    always / never
+#   TRAILER_GUARD_TTY_IN, TRAILER_GUARD_TTY_OUT: terminal to use (default
+#     /dev/tty); for tests and automation.
+
+tty_in=${TRAILER_GUARD_TTY_IN:-/dev/tty}
+tty_out=${TRAILER_GUARD_TTY_OUT:-/dev/tty}
+
+want_interactive() {
+    [ "$opt_ci" -eq 0 ] || return 1
+    setting=${TRAILER_GUARD_INTERACTIVE:-}
+    [ -n "$setting" ] || setting=$(git config --get trailerguard.interactive 2>/dev/null) || setting=auto
+    case $(printf '%s' "$setting" | tr '[:upper:]' '[:lower:]') in
+        0 | false | no | off | never) return 1 ;;
+        1 | true | yes | on | always) ;;
+        *) [ -t 2 ] || return 1 ;;   # auto (or unrecognised): only for a person at a terminal
+    esac
+    { : < "$tty_in"; } 2>/dev/null || return 1
+    { : >> "$tty_out"; } 2>/dev/null || return 1
+    exec 3< "$tty_in"
+    return 0
+}
+
+strip_message() {   # rewrite $msg_file without the blocked lines; true if it changed
+    tmp="$msg_file.trailer-guard.$$"
+    scan strip > "$tmp" || { rm -f "$tmp"; die "failed to process $msg_file"; }
+    if cmp -s "$tmp" "$msg_file"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    cat "$tmp" > "$msg_file"   # keep the original file (and its permissions)
+    rm -f "$tmp"
+    return 0
+}
+
+tab=$(printf '\t')
+
+print_hits() {
+    printf '%s\n' "$hits" | while IFS="$tab" read -r num pattern text; do
+        printf '    line %s: %s   [blocked: %s]\n' "$num" "$text" "$pattern"
+    done
+}
+
+editor_command() {
+    # Inside commit-msg, git sets GIT_EDITOR=: when it is not opening an editor
+    # itself (git commit -m / -F). That means "no editor this time", not "the
+    # user's editor is ':'", so look past it to core.editor, VISUAL, EDITOR.
+    if [ "${GIT_EDITOR-}" = ":" ]; then
+        ed=$(unset GIT_EDITOR; git var GIT_EDITOR 2>/dev/null) || ed=""
+    else
+        ed=$(git var GIT_EDITOR 2>/dev/null) || ed=""
+    fi
+    [ -n "$ed" ] && [ "$ed" != ":" ] || ed=vi
+    printf '%s\n' "$ed"
+}
+
+edit_message() {
+    ed=$(editor_command)
+    printf 'Opening %s ...\n' "$ed" >> "$tty_out"
+    # Same invocation as git: the editor string may carry arguments ("code --wait").
+    sh -c "$ed \"\$@\"" "$ed" "$msg_file" <&3 >> "$tty_out" 2>&1 ||
+        printf 'The editor exited with an error.\n' >> "$tty_out"
+}
+
+remediate() {   # 0 = message fixed, go ahead; 1 = abort
+    while :; do
+        count=$(( $(printf '%s\n' "$hits" | wc -l) ))
+        {
+            printf '\n%s: found %d blocked trailer(s):\n\n' "$PROG" "$count"
+            print_hits
+            printf '\nPolicy: %s\n\n' "$P_SOURCE"
+            printf '  [1] Remove blocked trailers and commit\n'
+            printf '  [2] Edit commit message\n'
+            printf '  [3] Abort\n\n'
+        } >> "$tty_out"
+
+        choice=""
+        while :; do
+            printf 'Choose 1, 2 or 3: ' >> "$tty_out"
+            if ! IFS= read -r choice <&3; then
+                printf '\n' >> "$tty_out"
+                return 1   # end of input: nobody is answering
+            fi
+            choice=$(printf '%s' "$choice" | tr -d ' \r')
+            case $choice in
+                1 | 2 | 3) break ;;
+                *) printf 'Please type 1, 2 or 3.\n' >> "$tty_out" ;;
+            esac
+        done
+
+        case $choice in
+            1)
+                strip_message
+                printf 'Removed %d blocked trailer line(s).\n' "$count" >> "$tty_out" ;;
+            2)
+                edit_message ;;
+            3)
+                return 1 ;;
+        esac
+
+        hits=$(scan reject) || die "failed to read $msg_file"
+        case $hits in "" | exempt*) return 0 ;; esac
+        printf '\nThe message still has blocked trailers.\n' >> "$tty_out"
+    done
+}
+
 # --- main ----------------------------------------------------------------------
 
 resolve_policy
@@ -324,26 +443,30 @@ fi
 [ -f "$msg_file" ] || die "commit message file not found: $msg_file"
 
 if [ "$P_MODE" = strip ] && [ "$opt_ci" -eq 0 ]; then
-    tmp="$msg_file.trailer-guard.$$"
-    scan strip > "$tmp" || { rm -f "$tmp"; die "failed to process $msg_file"; }
-    if ! cmp -s "$tmp" "$msg_file"; then
-        cat "$tmp" > "$msg_file"   # keep the original file (and its permissions)
+    if strip_message; then
         printf '%s: removed blocked trailer line(s) from the commit message.\n' "$PROG" >&2
     fi
-    rm -f "$tmp"
     exit 0
 fi
 
 hits=$(scan reject) || die "failed to read $msg_file"
-[ -z "$hits" ] && exit 0
-case $hits in exempt*) exit 0 ;; esac
+case $hits in "" | exempt*) exit 0 ;; esac
 
-tab=$(printf '\t')
+if want_interactive; then
+    if remediate; then
+        exit 0
+    fi
+    {
+        printf '%s: commit aborted.\n' "$PROG"
+        printf 'Your message is saved. To reuse it:\n'
+        printf '    git commit -e -F "$(git rev-parse --git-dir)/COMMIT_EDITMSG"\n'
+    } >&2
+    exit 1
+fi
+
 {
     printf '%s: commit rejected, the message contains blocked trailer line(s):\n\n' "$PROG"
-    printf '%s\n' "$hits" | while IFS="$tab" read -r num pattern text; do
-        printf '    line %s: %s   [blocked: %s]\n' "$num" "$text" "$pattern"
-    done
+    print_hits
     printf '\nPolicy: %s\n' "$P_SOURCE"
     if [ "$opt_ci" -eq 0 ]; then
         printf 'Remove those lines and commit again. To reuse your message:\n'

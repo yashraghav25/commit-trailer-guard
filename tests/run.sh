@@ -11,7 +11,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 export HOME="$WORK/home"
 mkdir -p "$HOME"
-unset GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
+unset GIT_CONFIG_GLOBAL XDG_CONFIG_HOME GIT_EDITOR VISUAL EDITOR TRAILER_GUARD_INTERACTIVE
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
@@ -300,6 +300,106 @@ git add .trailer-guard && git commit -q -m "strip policy"
 printf 'x\n\nSigned-off-by: a\nTested-By: b\n' > "$WORK/m"
 expect 0 "strip mode: hook commits a cleaned message" -- git commit -q --allow-empty -F "$WORK/m"
 expect 0 "strip mode: CI accepts what the hook produced" -- sh "$ROOT/hooks/check-range.sh" HEAD~1 HEAD
+
+# --- interactive remediation -------------------------------------------------------
+# The menu talks to TRAILER_GUARD_TTY_IN / _OUT (normally /dev/tty); here those
+# are plain files, so answers are scripted and the screen can be inspected.
+
+IN="$WORK/tty-in"
+OUT="$WORK/tty-out"
+# answer ANSWERS command...   (forces interactive mode)
+answer() {
+    printf '%b' "$1" > "$IN"; : > "$OUT"; shift
+    TRAILER_GUARD_INTERACTIVE=1 TRAILER_GUARD_TTY_IN="$IN" TRAILER_GUARD_TTY_OUT="$OUT" "$@"
+}
+screen_has() { grep -qF -- "$1" "$OUT" && ok "$2" || { no "$2"; sed 's/^/       /' "$OUT"; }; }
+screen_empty() { [ ! -s "$OUT" ] && ok "$1" || { no "$1"; sed 's/^/       /' "$OUT"; }; }
+
+printf '#!/bin/sh\ngrep -v -e "^Co-Authored-By:" -e "^Claude-Session:" "$1" > "$1.tmp"; mv "$1.tmp" "$1"\necho clean >> "%s/editor.log"\n' "$WORK" > "$WORK/ed-clean.sh"
+printf '#!/bin/sh\necho noop >> "%s/editor.log"\n' "$WORK" > "$WORK/ed-noop.sh"
+dirty='Fix bug\n\nKeep this body.\n\nSigned-off-by: Me <m@e>\nCo-Authored-By: Bot <b@b>\nClaude-Session: s1\n'
+
+echo "interactive remediation: menu"
+new_repo
+cd "$WORK/repo" || exit 1
+msg "$dirty"
+expect 0 "[1] removes blocked trailers and allows the commit" -- answer '1\n' sh "$GUARD" "$WORK/msg"
+screen_has "found 2 blocked trailer(s)" "menu reports how many were found"
+screen_has "[1] Remove blocked trailers" "menu offers the three choices"
+screen_has "Removed 2 blocked trailer line(s)." "menu confirms the removal"
+if grep -qi 'co-authored-by\|claude-session' "$WORK/msg"; then no "[1] blocked lines gone"; else ok "[1] blocked lines gone"; fi
+grep -q 'Keep this body.' "$WORK/msg" && grep -q 'Signed-off-by: Me' "$WORK/msg" && ok "[1] everything else kept" || no "[1] everything else kept"
+
+msg "$dirty"
+expect 1 "[3] aborts the commit" -- answer '3\n' sh "$GUARD" "$WORK/msg"
+grep -q 'commit aborted' "$WORK/out" && ok "abort explains how to reuse the message" || no "abort explains how to reuse the message"
+grep -q 'Co-Authored-By' "$WORK/msg" && ok "[3] leaves the message untouched" || no "[3] leaves the message untouched"
+
+msg "$dirty"
+expect 0 "invalid and empty answers are asked again" -- answer 'x\n\n 1 \r\n' sh "$GUARD" "$WORK/msg"
+screen_has "Please type 1, 2 or 3." "invalid answer gets a hint"
+
+msg "$dirty"
+expect 1 "no answer at all (end of input) aborts" -- answer '' sh "$GUARD" "$WORK/msg"
+
+git config core.editor "sh $WORK/ed-clean.sh"
+msg "$dirty"
+expect 0 "[2] edit: fixed in the editor, commit allowed" -- answer '2\n' sh "$GUARD" "$WORK/msg"
+if grep -qi 'co-authored-by' "$WORK/msg"; then no "[2] editor changes kept"; else ok "[2] editor changes kept"; fi
+
+git config core.editor "sh $WORK/ed-noop.sh"
+: > "$WORK/editor.log"
+msg "$dirty"
+expect 1 "[2] edit without fixing shows the menu again, then [3] aborts" -- answer '2\n3\n' sh "$GUARD" "$WORK/msg"
+screen_has "still has blocked trailers" "menu says the edit did not fix it"
+grep -q noop "$WORK/editor.log" && ok "configured editor (core.editor) was used" || no "configured editor (core.editor) was used"
+
+git config core.editor "sh $WORK/ed-clean.sh"
+msg "$dirty"
+expect 0 "[2] works when git passes GIT_EDITOR=: (git commit -m)" -- answer '2\n' env GIT_EDITOR=: sh "$GUARD" "$WORK/msg"
+if grep -qi 'co-authored-by' "$WORK/msg"; then no "GIT_EDITOR=: is looked past to core.editor"; else ok "GIT_EDITOR=: is looked past to core.editor"; fi
+
+echo "interactive remediation: when it stays off"
+msg "$dirty"
+: > "$OUT"; printf '1\n' > "$IN"
+expect 1 "TRAILER_GUARD_INTERACTIVE=0 rejects as before" -- env TRAILER_GUARD_INTERACTIVE=0 TRAILER_GUARD_TTY_IN="$IN" TRAILER_GUARD_TTY_OUT="$OUT" sh "$GUARD" "$WORK/msg"
+screen_empty "no menu when turned off"
+expect 1 "auto: no menu when stderr is not a terminal" -- env TRAILER_GUARD_INTERACTIVE=auto TRAILER_GUARD_TTY_IN="$IN" TRAILER_GUARD_TTY_OUT="$OUT" sh "$GUARD" "$WORK/msg"
+screen_empty "auto stays quiet for scripts and GUIs"
+expect 1 "--ci never prompts" -- answer '1\n' sh "$GUARD" --ci "$WORK/msg"
+screen_empty "--ci shows no menu"
+expect 1 "unopenable terminal falls back to rejecting" -- env TRAILER_GUARD_INTERACTIVE=1 TRAILER_GUARD_TTY_IN="$WORK/no/such/tty" TRAILER_GUARD_TTY_OUT="$OUT" sh "$GUARD" "$WORK/msg"
+git config trailerguard.interactive true
+expect 0 "git config trailerguard.interactive = true turns it on" -- env TRAILER_GUARD_TTY_IN="$IN" TRAILER_GUARD_TTY_OUT="$OUT" sh "$GUARD" "$WORK/msg"
+msg "$dirty"
+expect 1 "TRAILER_GUARD_INTERACTIVE=0 overrides git config" -- env TRAILER_GUARD_INTERACTIVE=0 TRAILER_GUARD_TTY_IN="$IN" TRAILER_GUARD_TTY_OUT="$OUT" sh "$GUARD" "$WORK/msg"
+git config --unset trailerguard.interactive
+pol '\tmode = strip\n\tblocked = Co-Authored-By\n'
+msg "$dirty"
+expect 0 "mode = strip needs no menu" -- answer '3\n' sh "$GUARD" "$WORK/msg"
+screen_empty "strip mode shows no menu"
+pol '\tblocked = Co-Authored-By\n\tignore = Claude-Session\n'
+msg "$dirty"
+expect 0 "exempt commits need no menu" -- answer '3\n' sh "$GUARD" "$WORK/msg"
+screen_empty "exempt commit shows no menu"
+rm .trailer-guard
+
+echo "interactive remediation: through git commit"
+new_repo
+cd "$WORK/repo" || exit 1
+sh "$ROOT/install.sh" > /dev/null
+git commit -q --allow-empty -m base
+base=$(git rev-parse HEAD)
+expect 0 "git commit -m + [1]: commit is created" -- answer '1\n' git commit -q --allow-empty -m "Fix bug" -m "Co-Authored-By: Bot <b@b>"
+if git log -1 --format=%B | grep -qi co-authored-by; then no "[1] committed message has no blocked trailer"; else ok "[1] committed message has no blocked trailer"; fi
+[ "$(git log -1 --format=%s)" = "Fix bug" ] && ok "[1] subject preserved" || no "[1] subject preserved"
+git config core.editor "sh $WORK/ed-clean.sh"
+expect 0 "git commit -m + [2] opens the editor anyway" -- answer '2\n' git commit -q --allow-empty -m "Second" -m "Claude-Session: s2"
+if git log -1 --format=%B | grep -qi claude-session; then no "[2] committed message fixed in editor"; else ok "[2] committed message fixed in editor"; fi
+before=$(git rev-parse HEAD)
+expect 1 "git commit -m + [3]: no commit" -- answer '3\n' git commit -q --allow-empty -m "Third" -m "Co-Authored-By: x"
+[ "$(git rev-parse HEAD)" = "$before" ] && ok "[3] HEAD unchanged" || no "[3] HEAD unchanged"
+expect 0 "CI accepts the remediated commits" -- sh "$ROOT/hooks/check-range.sh" "$base" HEAD
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
