@@ -1,7 +1,7 @@
 # Add to .pre-commit-config.yaml in your repository, then run once:
 #   pre-commit install --hook-type commit-msg
 repos:
-  - repo: https://github.com/OWNER/commit-trailer-guard
+  - repo: https://github.com/yashraghav25/commit-trailer-guard
     rev: v1.0.0
     hooks:
       - id: trailer-guard

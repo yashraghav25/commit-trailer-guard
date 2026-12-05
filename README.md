@@ -33,7 +33,7 @@ Add to `.pre-commit-config.yaml` in your repository:
 
 ```yaml
 repos:
-  - repo: https://github.com/OWNER/commit-trailer-guard
+  - repo: https://github.com/yashraghav25/commit-trailer-guard
     rev: v1.0.0
     hooks:
       - id: trailer-guard
@@ -50,7 +50,7 @@ pre-commit install --hook-type commit-msg
 ### 2. Installer script (no extra tools)
 
 ```sh
-git clone https://github.com/OWNER/commit-trailer-guard
+git clone https://github.com/yashraghav25/commit-trailer-guard
 sh commit-trailer-guard/install.sh --repo path/to/your/repo   # one repository
 sh commit-trailer-guard/install.sh --global                   # every repository on this machine
 ```
@@ -93,7 +93,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: OWNER/commit-trailer-guard@v1
+      - uses: yashraghav25/commit-trailer-guard@v1
         # with:
         #   block: Co-Authored-By, Claude-Session, Generated-By
 ```
