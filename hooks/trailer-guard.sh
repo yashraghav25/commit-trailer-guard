@@ -341,8 +341,11 @@ want_interactive() {
         1 | true | yes | on | always) ;;
         *) [ -t 2 ] || return 1 ;;   # auto (or unrecognised): only for a person at a terminal
     esac
-    { : < "$tty_in"; } 2>/dev/null || return 1
-    { : >> "$tty_out"; } 2>/dev/null || return 1
+    # Probe in subshells: in a POSIX shell (dash, bash --posix) a failed
+    # redirection on a special built-in such as ':' or 'exec' exits the whole
+    # script, so only open fd 3 for real once we know it will work.
+    ( : < "$tty_in" ) 2>/dev/null || return 1
+    ( : >> "$tty_out" ) 2>/dev/null || return 1
     exec 3< "$tty_in"
     return 0
 }
